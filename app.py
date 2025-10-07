@@ -6,6 +6,12 @@ from datetime import datetime
 import sys
 from sqlalchemy.sql import text
 
+# ============================================
+# IMPORTAR OpenTelemetry
+# ============================================
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
+
 app = Flask(__name__)
 
 # Configuração do PostgreSQL via variáveis de ambiente
@@ -15,7 +21,6 @@ DB_HOST = os.getenv('POSTGRES_HOST')
 DB_PORT = os.getenv('POSTGRES_PORT')
 DB_NAME = os.getenv('POSTGRES_DB')
 
-# Construir a URL do banco de dados
 DATABASE_URL = f'postgresql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}'
 
 app.config['SQLALCHEMY_DATABASE_URI'] = DATABASE_URL
@@ -31,16 +36,15 @@ logging.basicConfig(
     ]
 )
 
-# Create logger
 logger = logging.getLogger(__name__)
-
-# Log das configurações do banco (sem senha por segurança)
 logger.info(f"Database configuration: Host={DB_HOST}, Port={DB_PORT}, DB={DB_NAME}, User={DB_USER}")
 
 # Inicializar o banco de dados
 db = SQLAlchemy(app)
 
-# Modelos do banco de dados
+# ============================================
+# MODELS (definir antes de init_telemetry)
+# ============================================
 class User(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     name = db.Column(db.String(100), nullable=False)
@@ -85,140 +89,163 @@ class RequestLog(db.Model):
             'created_at': self.created_at.isoformat()
         }
 
-# Criar tabelas (com tratamento de erro)
-try:
-    with app.app_context():
+# ============================================
+# INICIALIZAR TELEMETRY DENTRO DO CONTEXTO
+# ============================================
+from otel_config import init_telemetry
+
+# CRITICAL FIX: Inicializar dentro do app context
+with app.app_context():
+    tracer, meter = init_telemetry(app, db.engine)
+    
+    # Criar tabelas
+    try:
         db.create_all()
-    logger.info("Database tables created successfully")
-except Exception as e:
-    logger.error(f"Error creating database tables: {e}")
-
-# Request logging middleware
-@app.before_request
-def log_request_info():
-    logger.info(f"Request: {request.method} {request.url} from {request.remote_addr}")
-    
-    # Salvar no banco de dados
-    try:
-        log_entry = RequestLog(
-            method=request.method,
-            endpoint=request.url,
-            ip_address=request.remote_addr
-        )
-        db.session.add(log_entry)
-        db.session.commit()
+        logger.info("Database tables created successfully")
     except Exception as e:
-        logger.error(f"Error saving request log: {e}")
-        db.session.rollback()
+        logger.error(f"Error creating database tables: {e}")
 
-@app.after_request
-def log_response_info(response):
-    logger.info(f"Response: {response.status_code} for {request.method} {request.path}")
-    
-    # Atualizar o log com o status code
-    try:
-        latest_log = RequestLog.query.order_by(RequestLog.id.desc()).first()
-        if latest_log:
-            latest_log.status_code = response.status_code
-            db.session.commit()
-    except Exception as e:
-        logger.error(f"Error updating request log: {e}")
-        db.session.rollback()
-    
-    return response
+# Criar métricas customizadas (fora do context é ok)
+request_counter = meter.create_counter(
+    name="http_requests_total",
+    description="Total de requisições HTTP",
+    unit="1"
+)
 
-# Error handler
-@app.errorhandler(404)
-def not_found(error):
-    logger.warning(f"404 Error: {request.method} {request.url} - {error}")
-    return jsonify({"error": "Endpoint not found"}), 404
+message_counter = meter.create_counter(
+    name="messages_created_total",
+    description="Total de mensagens criadas",
+    unit="1"
+)
 
-@app.errorhandler(500)
-def internal_error(error):
-    logger.error(f"500 Error: {request.method} {request.url} - {error}")
-    return jsonify({"error": "Internal server error"}), 500
+user_counter = meter.create_counter(
+    name="users_created_total",
+    description="Total de usuários criados",
+    unit="1"
+)
 
-# Define a simple route
+# ============================================
+# ROUTES
+# ============================================
+
 @app.route('/')
 def hello():
     logger.info("Hello endpoint accessed")
     return "Hello, World!"
 
-# GET request - retrieve user info
 @app.route('/user/<name>')
 def get_user(name):
-    logger.info(f"User endpoint accessed for: {name}")
-    try:
-        if len(name) < 2:
-            raise ValueError("Name too short")
+    with tracer.start_as_current_span("get_user_operation") as span:
+        span.set_attribute("user.name", name)
+        span.set_attribute("user.name.length", len(name))
         
-        # Verificar se usuário já existe, se não, criar
-        user = User.query.filter_by(name=name).first()
-        if not user:
-            user = User(name=name)
-            db.session.add(user)
-            db.session.commit()
-            logger.info(f"New user created: {name}")
+        logger.info(f"User endpoint accessed for: {name}")
         
-        return jsonify({
-            "message": f"Hello, {name}!",
-            "user": user.to_dict()
-        })
-    except ValueError as e:
-        logger.error(f"Validation error in get_user: {e}")
-        return jsonify({"error": "Name must be at least 2 characters"}), 400
-    except Exception as e:
-        logger.error(f"Database error in get_user: {e}")
-        return jsonify({"error": "Internal server error"}), 500
+        try:
+            if len(name) < 2:
+                span.set_status(Status(StatusCode.ERROR, "Name too short"))
+                raise ValueError("Name too short")
+            
+            with tracer.start_as_current_span("database.check_user"):
+                user = User.query.filter_by(name=name).first()
+            
+            if not user:
+                with tracer.start_as_current_span("database.create_user"):
+                    user = User(name=name)
+                    db.session.add(user)
+                    db.session.commit()
+                    logger.info(f"New user created: {name}")
+                    
+                    user_counter.add(1, {"operation": "create"})
+                    span.add_event("user_created", {"user_id": user.id})
+            
+            span.set_attribute("user.id", user.id)
+            span.set_status(Status(StatusCode.OK))
+            
+            return jsonify({
+                "message": f"Hello, {name}!",
+                "user": user.to_dict()
+            })
+            
+        except ValueError as e:
+            logger.error(f"Validation error in get_user: {e}")
+            return jsonify({"error": "Name must be at least 2 characters"}), 400
+        except Exception as e:
+            span.set_status(Status(StatusCode.ERROR, str(e)))
+            span.record_exception(e)
+            logger.error(f"Database error in get_user: {e}")
+            return jsonify({"error": "Internal server error"}), 500
 
-# POST request - create/submit data
 @app.route('/submit', methods=['POST'])
 def submit_data():
-    logger.info("Submit endpoint accessed")
-    try:
-        data = request.get_json()
-        if not data:
-            logger.warning("No JSON data received in submit")
-            return jsonify({"status": "error", "message": "No JSON data received"}), 400
+    with tracer.start_as_current_span("submit_data_operation") as span:
+        logger.info("Submit endpoint accessed")
         
-        if 'message' not in data:
-            logger.warning("Missing 'message' field in submit data")
-            return jsonify({"status": "error", "message": "Missing 'message' field"}), 400
-        
-        # Salvar mensagem no banco de dados
-        message_entry = Message(
-            message=data['message'],
-            ip_address=request.remote_addr
-        )
-        db.session.add(message_entry)
-        db.session.commit()
-        
-        logger.info(f"Successfully processed and saved message: {data['message']}")
-        return jsonify({
-            "status": "success",
-            "received_message": data['message'],
-            "message_id": message_entry.id,
-            "response": "Data received and saved successfully!",
-            "timestamp": datetime.now().isoformat()
-        })
-    except Exception as e:
-        logger.error(f"Unexpected error in submit_data: {e}")
-        db.session.rollback()
-        return jsonify({"status": "error", "message": "Internal server error"}), 500
+        try:
+            data = request.get_json()
+            
+            if not data:
+                span.set_status(Status(StatusCode.ERROR, "No JSON data"))
+                return jsonify({"status": "error", "message": "No JSON data received"}), 400
+            
+            if 'message' not in data:
+                span.set_status(Status(StatusCode.ERROR, "Missing message field"))
+                return jsonify({"status": "error", "message": "Missing 'message' field"}), 400
+            
+            span.set_attribute("message.length", len(data['message']))
+            span.set_attribute("request.ip", request.remote_addr)
+            
+            with tracer.start_as_current_span("database.insert_message"):
+                message_entry = Message(
+                    message=data['message'],
+                    ip_address=request.remote_addr
+                )
+                db.session.add(message_entry)
+                db.session.commit()
+                
+                span.set_attribute("message.id", message_entry.id)
+            
+            message_counter.add(1, {"source": "api"})
+            
+            span.add_event("message_saved", {
+                "message_id": message_entry.id,
+                "timestamp": datetime.now().isoformat()
+            })
+            
+            span.set_status(Status(StatusCode.OK))
+            
+            logger.info(f"Successfully processed and saved message: {data['message']}")
+            return jsonify({
+                "status": "success",
+                "received_message": data['message'],
+                "message_id": message_entry.id,
+                "response": "Data received and saved successfully!",
+                "timestamp": datetime.now().isoformat()
+            })
+            
+        except Exception as e:
+            span.set_status(Status(StatusCode.ERROR, str(e)))
+            span.record_exception(e)
+            logger.error(f"Unexpected error in submit_data: {e}")
+            db.session.rollback()
+            return jsonify({"status": "error", "message": "Internal server error"}), 500
 
-# Health check endpoint
+@app.before_request
+def before_request_telemetry():
+    request_counter.add(1, {
+        "method": request.method,
+        "endpoint": request.endpoint or "unknown"
+    })
+
 @app.route('/health')
 def health_check():
     logger.info("Health check accessed")
     try:
         db.session.execute(text('SELECT 1'))
         db_status = "connected"
-        
-        # Estatísticas do banco
         user_count = User.query.count()
         message_count = Message.query.count()
         log_count = RequestLog.query.count()
-        
     except Exception as e:
         db_status = f"error: {str(e)}"
         user_count = message_count = log_count = 0
@@ -235,33 +262,6 @@ def health_check():
         "version": "1.0.0"
     })
 
-# Novo endpoint para listar usuários
-@app.route('/users')
-def list_users():
-    try:
-        users = User.query.all()
-        return jsonify({
-            "users": [user.to_dict() for user in users],
-            "count": len(users)
-        })
-    except Exception as e:
-        logger.error(f"Error listing users: {e}")
-        return jsonify({"error": "Internal server error"}), 500
-
-# Novo endpoint para listar mensagens
-@app.route('/messages')
-def list_messages():
-    try:
-        messages = Message.query.order_by(Message.created_at.desc()).all()
-        return jsonify({
-            "messages": [message.to_dict() for message in messages],
-            "count": len(messages)
-        })
-    except Exception as e:
-        logger.error(f"Error listing messages: {e}")
-        return jsonify({"error": "Internal server error"}), 500
-
-# Run the application
 if __name__ == '__main__':
     host = os.getenv('FLASK_HOST', '0.0.0.0')
     port = int(os.getenv('FLASK_PORT', '5000'))

@@ -1,12 +1,14 @@
 flask 
-fastapi 
-opentelemetry-distro 
-opentelemetry-exporter-otlp
 Flask-SQLAlchemy
 psycopg2-binary
-python-dotenv
+flask_sqlalchemy
+opentelemetry-api
+opentelemetry-sdk
+# Instrumentação automática para Flask e SQLAlchemy
 opentelemetry-instrumentation-flask
 opentelemetry-instrumentation-sqlalchemy
-opentelemetry-instrumentation-requests
-opentelemetry-instrumentation-wsgi
-flask_sqlalchemy
+# Exporters (escolha baseado no seu backend)
+opentelemetry-exporter-otlp-proto-grpc  # Para gRPC
+opentelemetry-exporter-otlp-proto-http  # Para HTTP
+# Opcional mas recomendado
+opentelemetry-instrumentation-logging
